@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>sway — PROTOTYPE: Grapple &amp; Air-Control Sandbox (#6)</title>
+    <style>
+      :root {
+        --bg: #070913;
+        --panel: rgba(9, 13, 28, 0.88);
+        --border: rgba(207, 239, 255, 0.16);
+        --text: #e6f4ff;
+        --muted: #8aa0bd;
+        --cyan: #00f0ff;
+        --amber: #ff8c00;
+        --emerald: #00f5a0;
+        --crimson: #e11d48;
+      }
+      * {
+        box-sizing: border-box;
+        user-select: none;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      #app {
+        position: fixed;
+        inset: 0;
+      }
+      #speedlines {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 2;
+      }
+      #hud {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 3;
+      }
+      .badge-proto {
+        position: absolute;
+        top: 14px;
+        left: 16px;
+        padding: 5px 10px;
+        border: 1px solid rgba(255, 140, 0, 0.45);
+        background: rgba(255, 140, 0, 0.12);
+        color: #ffb347;
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .telemetry {
+        position: absolute;
+        top: 48px;
+        left: 16px;
+        background: rgba(7, 10, 22, 0.72);
+        border: 1px solid var(--border);
+        padding: 10px 12px;
+        min-width: 245px;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .telemetry-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .telemetry-label {
+        color: var(--muted);
+      }
+      .state-pill {
+        display: inline-block;
+        padding: 1px 7px;
+        font-weight: 700;
+        border-radius: 2px;
+      }
+      .state-GROUND { background: rgba(207, 239, 255, 0.16); color: #cfefff; }
+      .state-SLIDE { background: rgba(56, 189, 248, 0.22); color: #38bdf8; }
+      .state-AIR { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+      .state-SWING-TAUT { background: rgba(255, 140, 0, 0.25); color: #ff9f2e; }
+      .state-SWING-SLACK { background: rgba(0, 240, 255, 0.18); color: #00f0ff; }
+
+      .speed-box {
+        position: absolute;
+        bottom: 24px;
+        left: 24px;
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+      }
+      .speed-num {
+        font-size: 44px;
+        font-weight: 800;
+        line-height: 1;
+        letter-spacing: -0.03em;
+        text-shadow: 0 0 18px rgba(0, 240, 255, 0.35);
+      }
+      .speed-unit {
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .controls-hint {
+        position: absolute;
+        bottom: 24px;
+        right: 24px;
+        text-align: right;
+        font-size: 11px;
+        color: var(--muted);
+        line-height: 1.65;
+        background: rgba(7, 10, 22, 0.65);
+        border: 1px solid var(--border);
+        padding: 8px 12px;
+      }
+      .controls-hint kbd {
+        color: var(--text);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        padding: 0 4px;
+        border-radius: 2px;
+        font-family: inherit;
+      }
+
+      /* Center reticle */
+      #reticle {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 14px;
+        height: 14px;
+        transform: translate(-50%, -50%);
+        transition: transform 80ms ease-out;
+      }
+      #reticle::before,
+      #reticle::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: 50%;
+        border: 1.5px solid rgba(207, 239, 255, 0.65);
+      }
+      #reticle.has-target::before {
+        border-color: var(--amber);
+        box-shadow: 0 0 10px rgba(255, 140, 0, 0.65);
+        transform: scale(1.25);
+      }
+      #reticle.swinging::before {
+        border-color: var(--cyan);
+        box-shadow: 0 0 12px rgba(0, 240, 255, 0.7);
+        transform: scale(0.85);
+      }
+      #reticle.dry-fire {
+        transform: translate(-50%, -50%) scale(1.65);
+      }
+      #reticle.dry-fire::before {
+        border-color: var(--crimson);
+      }
+
+      /* Projected lock bracket on targeted Anchor */
+      #anchor-bracket {
+        position: absolute;
+        width: 34px;
+        height: 34px;
+        margin-left: -17px;
+        margin-top: -17px;
+        border: 2px solid var(--amber);
+        box-shadow: 0 0 14px rgba(255, 140, 0, 0.45);
+        transform: rotate(45deg);
+        display: none;
+      }
+      #anchor-bracket.active {
+        display: block;
+      }
+      #anchor-bracket-label {
+        position: absolute;
+        transform: translate(-50%, 24px);
+        font-size: 11px;
+        color: var(--amber);
+        white-space: nowrap;
+        text-shadow: 0 1px 4px #000;
+        display: none;
+      }
+      #anchor-bracket-label.active {
+        display: block;
+      }
+
+      #toast {
+        position: absolute;
+        top: 18px;
+        left: 50%;
+        transform: translateX(-50%);
+        font-size: 12px;
+        letter-spacing: 0.06em;
+        padding: 5px 12px;
+        background: rgba(9, 13, 28, 0.85);
+        border: 1px solid var(--border);
+        opacity: 0;
+        transition: opacity 150ms ease;
+      }
+      #toast.visible {
+        opacity: 1;
+      }
+
+      /* Pause & Tuning Overlay */
+      #overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        background: rgba(5, 7, 16, 0.82);
+        backdrop-filter: blur(6px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      #overlay.hidden {
+        display: none;
+      }
+      .overlay-card {
+        width: min(860px, 100%);
+        max-height: 92vh;
+        overflow-y: auto;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        padding: 22px 24px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      }
+      .overlay-head {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 14px;
+        margin-bottom: 16px;
+      }
+      .overlay-title {
+        font-size: 18px;
+        font-weight: 700;
+        color: var(--cyan);
+      }
+      .overlay-sub {
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 4px;
+        line-height: 1.45;
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      button {
+        font-family: inherit;
+        font-size: 12px;
+        padding: 8px 14px;
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+      }
+      button:hover {
+        border-color: var(--cyan);
+        background: rgba(0, 240, 255, 0.12);
+      }
+      button.primary {
+        background: var(--cyan);
+        color: #031018;
+        border-color: var(--cyan);
+        font-weight: 700;
+      }
+      button.primary:hover {
+        background: #5bf5ff;
+      }
+      .tuning-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+        gap: 12px 18px;
+        margin-top: 14px;
+      }
+      .slider-item {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 11px;
+      }
+      .slider-head {
+        display: flex;
+        justify-content: space-between;
+        color: var(--muted);
+      }
+      .slider-val {
+        color: var(--text);
+        font-weight: 700;
+      }
+      input[type="range"] {
+        width: 100%;
+        accent-color: var(--cyan);
+      }
+      .section-label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--amber);
+        margin-top: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <canvas id="speedlines"></canvas>
+
+    <div id="hud">
+      <div class="badge-proto">PROTOTYPE · #6 GRAPPLE &amp; AIR-CONTROL SANDBOX</div>
+      <div class="telemetry" id="telemetry"></div>
+
+      <div id="reticle"></div>
+      <div id="anchor-bracket"></div>
+      <div id="anchor-bracket-label"></div>
+      <div id="toast"></div>
+
+      <div class="speed-box">
+        <div class="speed-num" id="speed-num">0.0</div>
+        <div class="speed-unit">m/s</div>
+      </div>
+
+      <div class="controls-hint">
+        <div><kbd>WASD</kbd> Move / Air-Strafe &nbsp; <kbd>Space</kbd> Jump / Release Boost</div>
+        <div><kbd>LMB (hold)</kbd> Tether Swing &nbsp; <kbd>Shift</kbd>/<kbd>C</kbd> Slide</div>
+        <div><kbd>R</kbd> Restart Start &nbsp; <kbd>Esc</kbd> Pause &amp; Tune Physics</div>
+      </div>
+    </div>
+
+    <div id="overlay">
+      <div class="overlay-card">
+        <div class="overlay-head">
+          <div>
+            <div class="overlay-title">sway — Grapple Pendulum &amp; Air-Control Prototype</div>
+            <div class="overlay-sub">
+              Throwaway greybox sandbox testing #3/#8 physics: 120 Hz Gaffer loop, BVH capsule collision,
+              cone-assisted Anchor lock, taut/slack Tether pendulum, Release Boost, Air-Strafe, and Slide.
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="primary" id="btn-play">Click to Lock Pointer &amp; Play</button>
+            <button id="btn-reset-pos">Reset to Start (R)</button>
+          </div>
+        </div>
+
+        <div class="section-label">Feel Presets</div>
+        <div class="btn-row" style="margin-top: 8px">
+          <button data-preset="baseline">Baseline (#3 Spec)</button>
+          <button data-preset="snappy">Snappy / High-G</button>
+          <button data-preset="floaty">Floaty / Long Arc</button>
+          <button id="btn-copy-params">Copy Current JSON</button>
+        </div>
+
+        <div class="section-label">Live Physics &amp; Camera Parameters</div>
+        <div class="tuning-grid" id="tuning-grid"></div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/prototype/main.ts"></script>
+  </body>
+</html>
