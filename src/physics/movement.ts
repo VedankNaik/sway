@@ -74,6 +74,10 @@ export function createPlayerState(spawnPos: Vec3, spawnYawDeg = 0): PlayerState 
   return state;
 }
 
+export function getPlayerSpeed(player: PlayerState): number {
+  return Math.hypot(player.vel.x, player.vel.y, player.vel.z);
+}
+
 export function computeCameraLookDir(yaw: number, pitch: number): Vec3 {
   const cosP = Math.cos(pitch);
   return {

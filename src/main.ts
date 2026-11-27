@@ -1,13 +1,12 @@
 /**
- * sway v1 M2 entry point:
- * 120 Hz Gaffer accumulator + alpha interpolation, hardened Pointer Lock,
- * kinematic traversal + MeshBVH collision, and Run state machine.
+ * sway v1 bootstrap: wires Course BVH, 120 Hz traversal, Run state machine,
+ * forward-MSAA + Bloom renderer, visual cues, HUD overlays, and sway.v1.* persistence.
  */
-import * as THREE from 'three';
-import { CAMERA_PARAMS, MOVEMENT_PARAMS } from './config/params';
+import { MOVEMENT_PARAMS } from './config/params';
 import { buildCourseGeometry } from './course/builder';
 import { V1_SKYLINE_COURSE } from './course/v1-skyline';
 import { validateCourse } from './course/validate';
+import { createHudOverlay } from './hud/overlay';
 import { InputController } from './input/controls';
 import {
   createAccumulatorState,
@@ -17,9 +16,14 @@ import {
 import { createBVHColliderWorld } from './physics/bvh';
 import {
   createPlayerState,
+  getPlayerSpeed,
   resetPlayerState,
   stepPlayerMovement,
 } from './physics/movement';
+import { CameraRig } from './render/camera';
+import { createTraversalCues } from './render/cues';
+import { createSwayScene } from './render/scene';
+import { createSpeedlinesOverlay } from './render/speedlines';
 import {
   createRunState,
   pauseRun,
@@ -27,6 +31,14 @@ import {
   resumeRun,
   stepRunState,
 } from './run/state';
+import {
+  loadRecords,
+  loadSettings,
+  recordCourseFinish,
+  resetCourseRecord,
+  saveSettings,
+  type SwaySettings,
+} from './storage/persistence';
 
 const validation = validateCourse(V1_SKYLINE_COURSE);
 if (!validation.ok) {
@@ -38,58 +50,22 @@ if (!validation.ok) {
 }
 
 const app = document.getElementById('app') ?? document.body;
-const renderer = new THREE.WebGLRenderer({
-  antialias: true,
-  powerPreference: 'high-performance',
-});
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.domElement.style.display = 'block';
-app.appendChild(renderer.domElement);
-
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x070913);
-scene.fog = new THREE.FogExp2(0x070913, 0.0028);
-
-const camera = new THREE.PerspectiveCamera(
-  CAMERA_PARAMS.defaultBaseFov,
-  window.innerWidth / window.innerHeight,
-  0.1,
-  900
-);
-camera.rotation.order = 'YXZ';
-
-scene.add(new THREE.HemisphereLight(0x9ec5ff, 0x1a0b1e, 1.1));
-const sunLight = new THREE.DirectionalLight(0xe0f2fe, 0.85);
-sunLight.position.set(120, 220, 80);
-scene.add(sunLight);
+let settings = loadSettings();
+let records = loadRecords();
 
 const builtCourse = buildCourseGeometry(V1_SKYLINE_COURSE);
-scene.add(builtCourse.staticGroup);
+const swayScene = createSwayScene(app, V1_SKYLINE_COURSE, builtCourse, settings.baseFov);
+swayScene.setBloomEnabled(settings.bloom);
 
-const anchorMeshes = new Map<string, THREE.Mesh>();
-const anchorGeo = new THREE.OctahedronGeometry(1.1, 0);
-for (const anchor of V1_SKYLINE_COURSE.anchors) {
-  const mat = new THREE.MeshBasicMaterial({ color: 0x64748b });
-  const mesh = new THREE.Mesh(anchorGeo, mat);
-  mesh.position.set(anchor.position.x, anchor.position.y, anchor.position.z);
-  scene.add(mesh);
-  anchorMeshes.set(anchor.id, mesh);
-}
+const cues = createTraversalCues(V1_SKYLINE_COURSE.anchors);
+swayScene.scene.add(cues.group);
 
-const tetherGeo = new THREE.BufferGeometry().setFromPoints([
-  new THREE.Vector3(),
-  new THREE.Vector3(),
-]);
-const tetherMat = new THREE.LineBasicMaterial({ color: 0x00f0ff });
-const tetherLine = new THREE.Line(tetherGeo, tetherMat);
-tetherLine.visible = false;
-scene.add(tetherLine);
-
-const statusBar = document.createElement('div');
-statusBar.style.cssText =
-  'position:fixed;top:12px;left:12px;padding:8px 12px;background:rgba(7,9,19,0.78);border:1px solid rgba(207,239,255,0.2);color:#e6f4ff;font:13px/1.4 ui-monospace,monospace;pointer-events:none;z-index:10;';
-app.appendChild(statusBar);
+const cameraRig = new CameraRig({
+  baseFov: settings.baseFov,
+  cameraRoll: settings.cameraRoll,
+});
+const speedlines = createSpeedlinesOverlay(app);
+speedlines.setEnabled(settings.speedlines);
 
 const colliderWorld = createBVHColliderWorld(builtCourse.compiledBvh.bvh);
 const player = createPlayerState(
@@ -97,19 +73,29 @@ const player = createPlayerState(
   V1_SKYLINE_COURSE.start.spawnYawDeg
 );
 const run = createRunState(V1_SKYLINE_COURSE);
-const input = new InputController();
+const input = new InputController({
+  sensitivity: settings.mouseSensitivity,
+  invertY: settings.invertY,
+});
 input.setYawDeg(V1_SKYLINE_COURSE.start.spawnYawDeg);
 const accumulator = createAccumulatorState();
-let lastAlpha = 1;
 
-function pauseWithFreeze(): void {
-  if (run.phase === 'READY' || run.phase === 'RUNNING') {
-    pauseRun(run);
-    resetAccumulator(accumulator);
-  }
+let hasEnteredCourse = false;
+let lastAlpha = 1;
+let prevFrameMs = performance.now();
+
+function applySettingsState(next: SwaySettings): void {
+  settings = saveSettings(next);
+  input.sensitivity = settings.mouseSensitivity;
+  input.invertY = settings.invertY;
+  cameraRig.baseFov = settings.baseFov;
+  cameraRig.cameraRoll = settings.cameraRoll;
+  swayScene.setBloomEnabled(settings.bloom);
+  speedlines.setEnabled(settings.speedlines);
+  hud.applySettings(settings);
 }
 
-function restartFullRun(): void {
+function restartFullRun(acquireLock = false): void {
   resetRunState(run, V1_SKYLINE_COURSE);
   resetPlayerState(
     player,
@@ -119,45 +105,83 @@ function restartFullRun(): void {
   input.clearTransientInputs();
   input.setYawDeg(V1_SKYLINE_COURSE.start.spawnYawDeg);
   resetAccumulator(accumulator);
+  cues.reset();
+  cameraRig.reset(settings.baseFov);
+  hud.clearSplitToast();
   lastAlpha = 1;
+
+  if (acquireLock) {
+    hasEnteredCourse = true;
+    hud.setScreen('NONE');
+    void input.requestLock(swayScene.renderer.domElement);
+  } else if (input.isPointerLocked) {
+    hud.setScreen('NONE');
+  } else {
+    hud.setScreen(hasEnteredCourse ? 'PAUSE' : 'TITLE');
+  }
 }
 
-function formatRunTime(ms: number): string {
-  const totalCs = Math.floor(ms / 10);
-  const cs = totalCs % 100;
-  const totalSec = Math.floor(totalCs / 100);
-  const sec = totalSec % 60;
-  const min = Math.floor(totalSec / 60);
-  return `${min}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+const hud = createHudOverlay(app, settings, {
+  onPlay: () => {
+    hasEnteredCourse = true;
+    void input.requestLock(swayScene.renderer.domElement);
+  },
+  onResume: () => {
+    void input.requestLock(swayScene.renderer.domElement);
+  },
+  onRestart: () => {
+    restartFullRun(true);
+  },
+  onSettingsChange: (next) => {
+    applySettingsState(next);
+  },
+  onResetPb: () => {
+    records = resetCourseRecord(V1_SKYLINE_COURSE.id);
+    hud.setPersonalBest(records.courses[V1_SKYLINE_COURSE.id]);
+  },
+});
+hud.setPersonalBest(records.courses[V1_SKYLINE_COURSE.id]);
+
+function pauseWithFreeze(): void {
+  if (run.phase === 'READY' || run.phase === 'RUNNING') {
+    pauseRun(run);
+    resetAccumulator(accumulator);
+    hud.setScreen(hasEnteredCourse ? 'PAUSE' : 'TITLE');
+  }
 }
 
 const onCanvasClick = (): void => {
   if (!input.isPointerLocked && run.phase !== 'FINISHED') {
-    void input.requestLock(renderer.domElement);
+    hasEnteredCourse = true;
+    void input.requestLock(swayScene.renderer.domElement);
   }
 };
 
 const onPointerLockChange = (): void => {
-  const locked = document.pointerLockElement === renderer.domElement;
+  const locked = document.pointerLockElement === swayScene.renderer.domElement;
   input.onPointerLockChange(locked);
   if (locked) {
+    hasEnteredCourse = true;
     if (run.phase === 'PAUSED') {
       resumeRun(run);
     }
     resetAccumulator(accumulator);
-  } else {
+    hud.setScreen('NONE');
+  } else if (run.phase !== 'FINISHED') {
     pauseWithFreeze();
   }
 };
 
 const onWindowBlur = (): void => {
   input.onWindowBlur();
-  pauseWithFreeze();
+  if (run.phase !== 'FINISHED') {
+    pauseWithFreeze();
+  }
 };
 
 const onVisibilityChange = (): void => {
   resetAccumulator(accumulator);
-  if (document.hidden) {
+  if (document.hidden && run.phase !== 'FINISHED') {
     pauseWithFreeze();
   }
 };
@@ -165,6 +189,10 @@ const onVisibilityChange = (): void => {
 const onKeyDown = (e: KeyboardEvent): void => {
   if (e.code === 'Escape' && input.isPointerLocked) {
     document.exitPointerLock();
+    return;
+  }
+  if (e.code === 'KeyR' && !e.repeat) {
+    restartFullRun(hasEnteredCourse);
     return;
   }
   input.onKeyDown(e.code, e.repeat);
@@ -187,12 +215,11 @@ const onMouseMove = (e: MouseEvent): void => {
 };
 
 const onResize = (): void => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
+  swayScene.resize(window.innerWidth, window.innerHeight);
+  speedlines.resize(window.innerWidth, window.innerHeight);
 };
 
-renderer.domElement.addEventListener('click', onCanvasClick);
+swayScene.renderer.domElement.addEventListener('click', onCanvasClick);
 document.addEventListener('pointerlockchange', onPointerLockChange);
 document.addEventListener('visibilitychange', onVisibilityChange);
 window.addEventListener('blur', onWindowBlur);
@@ -207,18 +234,17 @@ let rafId = 0;
 
 function animate(timestampMs: number): void {
   rafId = requestAnimationFrame(animate);
+  const frameDt = Math.max(0, (timestampMs - prevFrameMs) / 1000);
+  prevFrameMs = timestampMs;
 
   if (input.consumeRestartRequested()) {
-    restartFullRun();
-    if (!input.isPointerLocked && run.phase === 'READY') {
-      // Remain ready until user clicks canvas to lock pointer.
-    }
+    restartFullRun(run.phase === 'FINISHED');
   }
 
   if (run.phase !== 'PAUSED' && run.phase !== 'FINISHED' && input.isPointerLocked) {
     const tick = stepAccumulatorFromTimestamp(accumulator, timestampMs, (fixedDt) => {
       const frame = input.sampleFrame();
-      stepPlayerMovement(
+      const stepEvt = stepPlayerMovement(
         player,
         frame,
         V1_SKYLINE_COURSE.anchors,
@@ -227,7 +253,21 @@ function animate(timestampMs: number): void {
         fixedDt
       );
 
+      cues.recordStepEvents(stepEvt, player, swayScene.camera.position);
+      if (stepEvt.landedHard > 0) {
+        cameraRig.triggerHardLanding(stepEvt.landedHard);
+      }
+
       const runEvt = stepRunState(run, V1_SKYLINE_COURSE, player.pos, frame, fixedDt);
+      if (runEvt.checkpointCleared) {
+        const pbSplits = records.courses[V1_SKYLINE_COURSE.id]?.checkpointSplitsMs;
+        hud.showSplitToast(
+          runEvt.checkpointCleared.index,
+          runEvt.checkpointCleared.splitMs,
+          pbSplits?.[runEvt.checkpointCleared.index - 1]
+        );
+      }
+
       if (runEvt.respawned) {
         resetPlayerState(
           player,
@@ -235,72 +275,65 @@ function animate(timestampMs: number): void {
           runEvt.respawned.spawnYawDeg
         );
         input.setYawDeg(runEvt.respawned.spawnYawDeg);
-      } else if (runEvt.finished && input.isPointerLocked) {
-        document.exitPointerLock();
+      } else if (runEvt.finished) {
+        const prevRecord = records.courses[V1_SKYLINE_COURSE.id];
+        const outcome = recordCourseFinish(
+          V1_SKYLINE_COURSE.id,
+          run.elapsedMs,
+          run.checkpointSplitsMs
+        );
+        records = outcome.records;
+        hud.setPersonalBest(records.courses[V1_SKYLINE_COURSE.id]);
+        hud.showFinishSummary(
+          run.elapsedMs,
+          run.checkpointSplitsMs,
+          outcome,
+          prevRecord?.checkpointSplitsMs
+        );
+        hud.setScreen('FINISH');
+        if (input.isPointerLocked) {
+          document.exitPointerLock();
+        }
       }
     });
     lastAlpha = tick.alpha;
   }
 
-  const interpX = player.prevPos.x + (player.pos.x - player.prevPos.x) * lastAlpha;
-  const interpY = player.prevPos.y + (player.pos.y - player.prevPos.y) * lastAlpha;
-  const interpZ = player.prevPos.z + (player.pos.z - player.prevPos.z) * lastAlpha;
-  const interpEye =
-    player.prevEyeHeight + (player.eyeHeight - player.prevEyeHeight) * lastAlpha;
-  const interpYaw = player.prevYaw + (player.yaw - player.prevYaw) * lastAlpha;
-  const interpPitch = player.prevPitch + (player.pitch - player.prevPitch) * lastAlpha;
+  cameraRig.update(
+    swayScene.camera,
+    player,
+    lastAlpha,
+    cues.boostKickAlpha(),
+    frameDt
+  );
+  cues.update(player, swayScene.camera, frameDt);
+  swayScene.updateGateVisuals(run.nextCheckpointIndex, timestampMs / 1000);
 
-  camera.position.set(interpX, interpY + interpEye, interpZ);
-  camera.rotation.set(interpPitch, interpYaw, 0, 'YXZ');
+  const speed = getPlayerSpeed(player);
+  speedlines.draw(speed, cues.boostKickAlpha(), timestampMs);
 
-  for (const anchor of V1_SKYLINE_COURSE.anchors) {
-    const mesh = anchorMeshes.get(anchor.id);
-    if (!mesh) continue;
-    const mat = mesh.material as THREE.MeshBasicMaterial;
-    if (player.swing?.anchor.id === anchor.id || player.inRangeAnchorIds.has(anchor.id)) {
-      mat.color.setHex(
-        player.targetAnchor?.anchor.id === anchor.id && !player.swing ? 0xff8c00 : 0x00f0ff
-      );
-    } else {
-      mat.color.setHex(0x64748b);
-    }
-  }
-
-  if (player.swing) {
-    const posAttr = tetherGeo.getAttribute('position') as THREE.BufferAttribute;
-    posAttr.setXYZ(0, interpX + 0.25, interpY + interpEye - 0.2, interpZ);
-    posAttr.setXYZ(
-      1,
-      player.swing.anchor.position.x,
-      player.swing.anchor.position.y,
-      player.swing.anchor.position.z
-    );
-    posAttr.needsUpdate = true;
-    tetherLine.visible = true;
-  } else {
-    tetherLine.visible = false;
-  }
-
-  const speed = Math.hypot(player.vel.x, player.vel.y, player.vel.z);
-  const cpDone = Math.min(
+  const clearedCheckpoints = Math.min(
     V1_SKYLINE_COURSE.checkpoints.length,
     run.nextCheckpointIndex - 1
   );
-  const lockHint = input.isPointerLocked
-    ? 'Esc: Pause | R: Restart'
-    : run.phase === 'FINISHED'
-      ? 'FINISHED — Press R to Restart'
-      : 'Click viewport to Lock Pointer & Play';
-  statusBar.textContent = `${formatRunTime(run.elapsedMs)} | CP ${cpDone}/${V1_SKYLINE_COURSE.checkpoints.length} | ${speed.toFixed(1)} m/s [${player.mode}] | ${lockHint}`;
+  hud.updateInRunHud(
+    player,
+    run.elapsedMs,
+    clearedCheckpoints,
+    V1_SKYLINE_COURSE.checkpoints.length,
+    swayScene.camera,
+    cues.isDryFiring(),
+    frameDt
+  );
 
-  renderer.render(scene, camera);
+  swayScene.render();
 }
 
 rafId = requestAnimationFrame(animate);
 
 window.addEventListener('beforeunload', () => {
   cancelAnimationFrame(rafId);
-  renderer.domElement.removeEventListener('click', onCanvasClick);
+  swayScene.renderer.domElement.removeEventListener('click', onCanvasClick);
   document.removeEventListener('pointerlockchange', onPointerLockChange);
   document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('blur', onWindowBlur);
@@ -311,12 +344,9 @@ window.addEventListener('beforeunload', () => {
   window.removeEventListener('mousemove', onMouseMove);
   window.removeEventListener('resize', onResize);
 
-  anchorGeo.dispose();
-  for (const mesh of anchorMeshes.values()) {
-    (mesh.material as THREE.Material).dispose();
-  }
-  tetherGeo.dispose();
-  tetherMat.dispose();
+  hud.dispose();
+  speedlines.dispose();
+  cues.dispose();
   builtCourse.dispose();
-  renderer.dispose();
+  swayScene.dispose();
 });
